@@ -135,8 +135,10 @@ func WithLanguages(tables ...*unicode.RangeTable) Option {
 // Unicode treats as distinct.
 //
 // Normalization is applied to the whole source, so under the compatibility
-// forms characters that fold to white space, such as U+00A0 NO-BREAK SPACE,
-// become token boundaries.
+// forms a character whose decomposition contains a space introduces a token
+// boundary: U+00B4 ACUTE ACCENT, for one, becomes a space followed by U+0301.
+// U+00A0 NO-BREAK SPACE and the other space characters need no such help:
+// they are white space, and so token boundaries, under every form.
 func WithNormalization(f norm.Form) Option {
 	return func(t *Tokenizer) {
 		t.form = f

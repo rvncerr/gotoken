@@ -118,7 +118,8 @@ tok.Tokenize("café") // {"café": {Language: 0, Base: [0, 5]}} — identical
 The form is configurable. `NFKC` additionally folds compatibility variants (fullwidth letters,
 ligatures, superscript digits) onto their plain counterparts, which widens matching at the cost
 of conflating characters Unicode treats as distinct; because normalization runs on the whole
-source, a no-break space then becomes a token boundary too. Callers that already normalize
+source, a character whose compatibility decomposition contains a space, such as the spacing
+acute accent U+00B4, then introduces a token boundary too. Callers that already normalize
 upstream can skip the pass:
 
 ```go

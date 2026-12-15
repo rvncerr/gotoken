@@ -719,9 +719,9 @@ func TestTokenizer_Normalization(t *testing.T) {
 			WithLanguages(unicode.Latin),
 			WithNormalization(norm.NFKC),
 		)
-		// Fullwidth letters and the fi ligature fold to ASCII, the no-break
-		// space between them becomes a token boundary, and case folding then
-		// lowercases the letters.
+		// Fullwidth letters and the fi ligature fold to ASCII, and case folding
+		// then lowercases the letters. The no-break space between them is white
+		// space under every form, so it delimits the two tokens regardless.
 		in := "ＰＤＦ ﬁle"
 		want := map[string]TokenInfo{
 			"pdf":  {Language: 0, Base: [2]int{0, 3}},

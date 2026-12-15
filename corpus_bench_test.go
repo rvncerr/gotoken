@@ -4,16 +4,34 @@ package gotoken
 //
 // They read the directory named by GOTOKEN_CORPUS, treating every regular file
 // as one document (GOTOKEN_CORPUS_SUFFIX, if set, keeps only files whose name
-// ends in it), and are skipped when the variable is unset:
+// ends in it), and are skipped when the variable is unset. The paper's first
+// corpus is the src directory of the Go 1.26.4 source archive:
 //
-//	export GOTOKEN_CORPUS=$(go env GOROOT)/src GOTOKEN_CORPUS_SUFFIX=.go
-//	go test -run '^$' -bench 'Corpus(Cost|Segments)' -benchtime 1x
-//	go test -run '^$' -bench CorpusThroughput -count 10
+//	curl -LO https://go.dev/dl/go1.26.4.src.tar.gz
+//	tar -xzf go1.26.4.src.tar.gz
+//	export GOTOKEN_CORPUS=$PWD/go/src GOTOKEN_CORPUS_SUFFIX=.go
+//	go test -run '^$' -bench 'Corpus(Cost|Segments|Scripts)' -benchtime 1x
+//	go test -run '^$' -bench CorpusThroughput -cpu 1 -count 5
 //
-// CorpusCost and CorpusSegments report deterministic counts as custom
-// metrics; their ns/op is the duration of the counting pass and carries no
-// meaning. CorpusThroughput is the timed one. The whole corpus is held in
-// memory so that no measurement includes file I/O.
+// Its second is the Russian locale of MDN Web Docs, the files/ru directory of
+// github.com/mdn/translated-content at commit
+// c6aa46c7b555a6a5bf98cc4b816329754cca7598, read with the same commands and
+//
+//	export GOTOKEN_CORPUS=$PWD/translated-content-c6aa46c7b555a6a5bf98cc4b816329754cca7598/files/ru
+//	export GOTOKEN_CORPUS_SUFFIX=.md
+//
+// Use the archive, not the src directory of an installed toolchain
+// ($(go env GOROOT)/src). Building Go adds generated files to that tree, among
+// them time/tzdata/zzipdata.go, a 1.4 MB string literal that forms one token
+// of some sixteen thousand segments, and a packager may remove others, so the
+// counts differ.
+//
+// CorpusCost, CorpusSegments and CorpusScripts report deterministic counts as
+// custom metrics; their ns/op is the duration of the counting pass and carries
+// no meaning. CorpusThroughput is the timed one: the paper reports the median of
+// its five runs, and -cpu 1 keeps the garbage collector on the same core as
+// the tokenizer. The whole corpus is held in memory so that no measurement
+// includes file I/O.
 
 import (
 	"hash/maphash"
@@ -446,6 +464,99 @@ func BenchmarkCorpusSegments(b *testing.B) {
 	}
 }
 
+// scriptStats says how far a corpus exercises script boundaries and language
+// labels under the corpus tokenizer's two tables, Latin (0) and Cyrillic (1).
+type scriptStats struct {
+	letters     [3]int64 // letters by label: Latin, Cyrillic, neither table
+	tokens      int64    // token occurrences
+	bothScripts int64    // tokens holding letters of both configured scripts
+	fused       int64    // tokens with two adjacent letter runs: a script change with no separator
+	features    [4]int64 // postings by label: Latin, Cyrillic, other script, undetermined
+}
+
+// corpusScripts measures scriptStats. Letters and tokens are classified with
+// the scanner's own rules; features are the postings of p, split by the label
+// Tokenize attached to them. "Other script" is a label of -1 with a real base,
+// "undetermined" the sentinel base.
+func corpusScripts(c *corpus, p Policy) scriptStats {
+	var st scriptStats
+	tok := newCorpusTokenizer(p)
+	sc := newScanner(tok.languages, tok.policy)
+
+	for _, doc := range c.docs {
+		for _, w := range strings.FieldsFunc(prepare(tok, doc), unicode.IsSpace) {
+			var seen [2]bool
+			fused, prevLetter, prevLang := false, false, -1
+			for _, r := range w {
+				letter := sc.classifyRune(r) == ClassLetter
+				lang := -1
+				if letter {
+					lang = sc.detectLangIndex(r)
+					if lang >= 0 {
+						st.letters[lang]++
+						seen[lang] = true
+					} else {
+						st.letters[2]++
+					}
+					if prevLetter && lang != prevLang {
+						fused = true
+					}
+				}
+				prevLetter, prevLang = letter, lang
+			}
+			st.tokens++
+			if seen[0] && seen[1] {
+				st.bothScripts++
+			}
+			if fused {
+				st.fused++
+			}
+		}
+
+		for _, info := range tok.Tokenize(doc) {
+			switch {
+			case info.Language >= 0:
+				st.features[info.Language]++
+			case info.Base != [2]int{}:
+				st.features[2]++
+			default:
+				st.features[3]++
+			}
+		}
+	}
+	return st
+}
+
+// BenchmarkCorpusScripts reports the script mix of the corpus and what the
+// language attribution makes of it, with features counted as postings under
+// the count policy at a cap of 16.
+//
+//	%letters-*      share of letters in the Latin table, the Cyrillic table, neither
+//	%tok-2scripts   token occurrences holding letters of both scripts
+//	%tok-fused      token occurrences in which two scripts meet with no separator
+//	%feat-*         postings labeled Latin, Cyrillic, other script, undetermined
+func BenchmarkCorpusScripts(b *testing.B) {
+	c := benchCorpus(b)
+	var st scriptStats
+	for b.Loop() {
+		st = corpusScripts(c, NewCountPolicy(16))
+	}
+
+	pct := func(n, of int64) float64 { return 100 * float64(n) / float64(of) }
+	letters := st.letters[0] + st.letters[1] + st.letters[2]
+	features := st.features[0] + st.features[1] + st.features[2] + st.features[3]
+
+	b.ReportMetric(pct(st.letters[0], letters), "%letters-latin")
+	b.ReportMetric(pct(st.letters[1], letters), "%letters-cyrillic")
+	b.ReportMetric(pct(st.letters[2], letters), "%letters-other")
+	b.ReportMetric(pct(st.bothScripts, st.tokens), "%tok-2scripts")
+	b.ReportMetric(pct(st.fused, st.tokens), "%tok-fused")
+	b.ReportMetric(pct(st.features[0], features), "%feat-latin")
+	b.ReportMetric(pct(st.features[1], features), "%feat-cyrillic")
+	b.ReportMetric(pct(st.features[2], features), "%feat-other")
+	b.ReportMetric(pct(st.features[3], features), "%feat-undetermined")
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"
@@ -545,6 +656,30 @@ func TestCorpusSmartTokenCost(t *testing.T) {
 	two := smartTokenCost(c, NewFixedPolicy(2))
 	if two.postings != 13 || two.filtered != 10 || two.features != 9+1+3+3 || two.maxFeatures != 9 {
 		t.Errorf("fixed2: got %+v", two)
+	}
+}
+
+func TestCorpusScripts(t *testing.T) {
+	c := &corpus{docs: []string{"hello привет helloпривет 123 π", "html-элемент"}}
+	got := corpusScripts(c, NewCountPolicy(16))
+
+	// Letters: hello twice and html are Latin, привет twice and элемент are
+	// Cyrillic, π is in neither table. Both scripts meet in helloпривет and
+	// in html-элемент, but only the former fuses them without a separator.
+	//
+	// Features: the first document gives hello (Latin), привет and the fused
+	// token (Cyrillic, the rightmost run), π (another script) and 123
+	// (undetermined); the second gives html and html- (Latin), элемент,
+	// -элемент and the whole token (Cyrillic) and the hyphen (undetermined).
+	want := scriptStats{
+		letters:     [3]int64{14, 19, 1},
+		tokens:      6,
+		bothScripts: 2,
+		fused:       1,
+		features:    [4]int64{3, 5, 1, 2},
+	}
+	if got != want {
+		t.Errorf("corpusScripts = %+v, want %+v", got, want)
 	}
 }
 
